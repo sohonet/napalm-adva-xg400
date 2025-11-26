@@ -12,7 +12,7 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-"""napalm-skeleton package."""
-from napalm_skeleton.skeleton import SkeletonDriver  # noqa
+"""napalm-adva_xg400 package."""
+from napalm_adva_xg400.adva_xg400 import AdvaXG400Driver  # noqa
 
-__all__ = ('SkeletonDriver',)
+__all__ = ('AdvaXG400Driver',)
