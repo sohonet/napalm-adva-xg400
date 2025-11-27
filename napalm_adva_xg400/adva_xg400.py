@@ -20,6 +20,7 @@ Read https://napalm.readthedocs.io for more information.
 """
 
 from napalm.base import NetworkDriver
+from napalm.base.helpers import textfsm_extractor
 from napalm.base.exceptions import (
     ConnectionException,
     SessionLockedException,
@@ -27,6 +28,7 @@ from napalm.base.exceptions import (
     ReplaceConfigException,
     CommandErrorException,
 )
+from netmiko import ConnectHandler
 
 
 class AdvaXG400Driver(NetworkDriver):
@@ -39,15 +41,265 @@ class AdvaXG400Driver(NetworkDriver):
         self.username = username
         self.password = password
         self.timeout = timeout
+        self.port = 22
+
+        if timeout is None:
+            self.timeout = 60
 
         if optional_args is None:
             optional_args = {}
+        self.optional_args = optional_args
 
     def open(self):
         """Implement the NAPALM method open (mandatory)"""
-        pass
 
+        device = {
+            'device_type':"generic",
+            'ip':self.hostname,
+            'port':self.port,
+            'username':self.username,
+            'password':self.password,
+            'timeout':self.timeout,
+            'conn_timeout':self.timeout,
+            'auth_timeout':self.timeout,
+            'verbose':False,
+        }
+        device.update(self.optional_args)
+
+        try:
+            self.device = ConnectHandler(**device)
+            self.device.session_preparation()
+            self.device.send_command("", expect_string=r">")
+
+        except Exception:
+            raise ConnectionException(
+                "Cannot connect to device: %s:%s" % (self.hostname, self.port)
+            )
 
     def close(self):
         """Implement the NAPALM method close (mandatory)"""
-        pass
+        self.device.disconnect()
+    
+    def send_command(self, command_list, expect_string=r">"):
+        """Convenience function for self.device.send_command
+        Supports a single command, or a list of commands
+        """
+        if type(command_list) == str:
+            return self.device.send_command(command_list, expect_string=expect_string)
+
+        return self.device.send_multiline(command_list, expect_string=expect_string)
+
+    def is_alive(self):
+        try:
+            self.send_command("")
+            return {"is_alive": True}
+        except AttributeError:
+            return {"is_alive": False}
+    
+    def get_facts(self):
+        # Get system information from the device
+        show_system = self.send_command("show")
+        system_info = textfsm_extractor(self, "show_system", show_system)[0]
+        show_inventory = self.send_command("show inventory")
+        serial_number = textfsm_extractor(self, "show_inventory", show_inventory)[0]
+        show_software = self.send_command("show software manifest active")
+        version = textfsm_extractor(self, "show_software", show_software)[0]
+
+        show_interface = self.send_command("show interface")
+        interfaces = textfsm_extractor(self, "show_interface", show_interface)
+        interface_list = [i["interface"] for i in interfaces]
+
+        # Calculate the uptime in number of seconds
+        uptime = 0
+        if system_info["uptimedays"]:
+            uptime += int(system_info["uptimedays"]) * 86400
+        if system_info["uptimehours"]:
+            uptime += int(system_info["uptimehours"]) * 3600
+        if system_info["uptimeminutes"]:
+            uptime += int(system_info["uptimeminutes"]) * 60
+        if system_info["uptimeseconds"]:
+            uptime += int(system_info["uptimeseconds"])
+        
+        return {
+            "hostname": system_info["hostname"],
+            "fqdn": system_info["hostname"]
+            if "." in system_info["hostname"]
+            else "false",
+            "vendor": "Adva",
+            "model": system_info["model"],
+            "serial_number": serial_number["serial"],
+            "interface_list": interface_list,
+            "os_version": version["version"],
+            "uptime": float(uptime),
+        }
+    
+    def _get_port_speed(self, speed):
+        # Translate adva port speeds to standard port speeds
+        if speed == "100mbps":
+            return 100
+        elif speed == "1000mbps":
+            return 1000
+        elif speed == "ety4-10g":
+            return 10000
+        elif speed == "ety-25g":
+            return 25000
+        elif speed == "ety5-40g":
+            return 40000
+        elif speed == "ety6-100g":
+            return 100000
+        else:
+            return -1
+
+    def get_interfaces(self):
+        # Get all interfaces
+        show_interface = self.send_command("show interface")
+        interfaces = textfsm_extractor(self, "show_interface", show_interface)
+
+        result = {}
+        # For each interface get more details
+        for i in interfaces:
+            show_interface_eth = self.send_command(f"show interface {i['interface']}/eth detail")
+            interface_details = textfsm_extractor(self, "show_interface_eth_detail", show_interface_eth)[0]
+
+            result[i["interface"]] = {
+                "description": i["userlabel"],
+                "is_enabled": i["adminstate"] == "is",
+                "is_up": i["operationstate"] == "normal",
+                "mac_address": interface_details["macaddress"],
+                "mtu": interface_details["mtu"],
+                "speed": None,
+                "last_flapped": -1.0,
+            }
+
+            # Get standardised port speed
+            if "dcn" in i["interface"]:
+                result[i["interface"]]["speed"] = self._get_port_speed(interface_details["negotiatedspeed"])
+            else:
+                result[i["interface"]]["speed"] = self._get_port_speed(interface_details["layer1"])
+        
+        return result
+    
+    def get_interfaces_ip(self):
+        # Get all interfaces
+        show_interface = self.send_command("show interface")
+        interfaces = textfsm_extractor(self, "show_interface", show_interface)
+
+        # Filter to only DCN interfaces
+        dcn_interfaces = [i for i in interfaces if "dcn" in i["interface"]]
+
+        # Get MAC address for each DCN interface
+        interface_macs = {}
+        for i in dcn_interfaces:
+            show_detail = self.send_command(f"show interface {i['interface']}/eth detail")
+            interface_details = textfsm_extractor(self, "show_interface_eth_detail", show_detail)[0]
+            if interface_details["macaddress"]:
+                interface_macs[i["interface"]] = interface_details["macaddress"]
+
+        # Get DCN interface config incl. mac address and IP
+        show_dcn = self.send_command("show dcn 1 dcn-interface")
+        dcn_configs = textfsm_extractor(self, "show_dcn_dcn_interface", show_dcn)
+
+        # Build MAC to IP mapping
+        mac_to_ip = {}
+        for config in dcn_configs:
+            if config.get("macaddress") and config.get("ipaddress"):
+                mac_to_ip[config["macaddress"]] = config["ipaddress"]
+
+        # Match interfaces to IPs via MAC address
+        result = {}
+        for interface, mac in interface_macs.items():
+            if mac in mac_to_ip:
+                ip, prefix = mac_to_ip[mac].split("/")
+
+                result[interface] = {
+                    "ipv4": {
+                        ip: {
+                            "prefix_length": int(prefix)
+                        }
+                    },
+                    "ipv6": {}
+                }
+
+        return result
+    
+    def get_interfaces_vlans(self):
+        # Get all interfaces
+        show_interface = self.send_command("show interface")
+        interfaces = textfsm_extractor(self, "show_interface", show_interface)
+        interface_list = [i["interface"] for i in interfaces]
+        # Get all flow points (incl. mgmt flows)
+        flow_points = textfsm_extractor(self, "show_interface_fp", show_interface)
+        flow_points_list = [i["interface"] for i in flow_points]
+
+        result = {}
+        # For each interface get any VLANs from their flow points
+        for iface in interface_list:
+            result[iface] = {
+                "mode": "trunk",
+                "access-vlan": -1,
+                "trunk-vlans": [],
+                "native-vlan": -1,
+                "tagged-native-vlan": False
+            }
+
+            interface_flow_points = [fp for fp in flow_points_list if f"{iface}/" in fp]
+            for fp in interface_flow_points:
+                show_fp = self.send_command(f"show interface {fp} detail")
+                fp_details = textfsm_extractor(self, "show_interface_fp_detail", show_fp)[0]
+                if fp_details["ctag"]:
+                    result[iface]["trunk-vlans"].append(fp_details["ctag"])
+                vlans = fp_details["vlanmembership"].split(",") if fp_details["vlanmembership"] else []
+                result[iface]["trunk-vlans"] += vlans
+                
+        return result
+
+    def _get_vlan_name(self, fp, connection_details):
+        for connection in connection_details:
+            if fp in connection["tplist"]:
+                return connection["userlabel"]
+    
+    def get_vlans(self):
+        # Get all flow points
+        show_interface = self.send_command("show interface")
+        show_flow_points = textfsm_extractor(self, "show_interface_fp", show_interface)
+        flow_points_list = [i["interface"] for i in show_flow_points]
+        # Get connection details (to get the user label for the VLAN name)
+        show_connections = self.send_command("show connection detail")
+        connection_details = textfsm_extractor(self, "show_connection_detail", show_connections)
+
+        result = {}
+        # Get VLANs from flow points
+        for fp in flow_points_list:
+            interface = fp.rsplit("/", 1)[0]
+            show_fp = self.send_command(f"show interface {fp} detail")
+            fp_details = textfsm_extractor(self, "show_interface_fp_detail", show_fp)[0]
+            if fp_details["ctag"]:
+                if fp_details["ctag"] not in result.keys():
+                    result[fp_details["ctag"]] = {
+                        "name": "",
+                        "interfaces": []
+                    }
+                result[fp_details["ctag"]]["interfaces"].append(interface)
+                # If it' a MGMT flow point add that to VLAN name
+                if "mgmt" in fp:
+                    result[fp_details["ctag"]]["name"] = "MGMT-VLAN"
+                else:
+                    result[fp_details["ctag"]]["name"] = self._get_vlan_name(fp, connection_details)
+            
+            vlans = fp_details["vlanmembership"].split(",") if fp_details["vlanmembership"] else []
+            for vlan in vlans:
+                if vlan not in result.keys():
+                    result[vlan] = {
+                        "name": "",
+                        "interfaces": []
+                    }
+                result[vlan]["interfaces"].append(interface)
+                result[vlan]["name"] = self._get_vlan_name(fp, connection_details)
+        
+        return result
+
+    def get_static_routes(self):
+        return {}
+
+    def get_lldp_neighbors(self):
+        return {}
