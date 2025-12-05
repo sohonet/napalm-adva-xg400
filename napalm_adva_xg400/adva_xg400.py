@@ -19,6 +19,9 @@ Napalm driver for AdvaXG400.
 Read https://napalm.readthedocs.io for more information.
 """
 
+import re
+import time
+
 from napalm.base import NetworkDriver
 from napalm.base.helpers import textfsm_extractor
 from napalm.base.exceptions import (
@@ -132,6 +135,71 @@ class AdvaXG400Driver(NetworkDriver):
             "os_version": version["version"],
             "uptime": float(uptime),
         }
+    
+    def get_config(self, retrieve="all"):
+        """Implementation of get_config for Adva XG400 Series.
+
+        Platform does not support candidate configs, and startup and running configs are identical.
+
+        The config retrieval process is asynchronous and requires:
+        1. Generate config file
+        2. Wait for async operation to complete
+        3. Retrieve the generated config
+        4. Clean up the config file
+        """
+
+        configs = {
+            "startup": "",
+            "running": "",
+            "candidate": "",
+        }
+
+        config_filename = "napalm-config"
+
+        # Generate the config file
+        generate_output = self.send_command(f"execute config-script generate filename {config_filename} format cli")
+
+        # Extract async operation number from output
+        match = re.search(r'show async-operation (\d+)', generate_output)
+        if not match:
+            raise CommandErrorException(
+                f"Failed to extract async operation number from: {generate_output}"
+            )
+        async_op_number = match.group(1)
+
+        # Poll for async operation completion (max 10 seconds)
+        max_wait_time = 10
+        poll_interval = 2
+        max_attempts = max_wait_time // poll_interval
+
+        for attempt in range(max_attempts):
+            time.sleep(poll_interval)
+
+            check_output = self.send_command(f"show async-operation {async_op_number}")
+
+            # Check if state is finished using regex
+            if re.search(r'state:\s+finished', check_output):
+                break
+        else:
+            # If we exhausted all attempts without finding "finished"
+            raise CommandErrorException(
+                f"Async operation {async_op_number} did not complete within {max_wait_time} seconds"
+            )
+
+        # Retrieve the config file
+        config_output = self.send_command(f"show config-script file {config_filename}")
+
+        # Delete the config file
+        self.send_command(f"execute config-script remove-file file-name {config_filename}")
+
+        # Set running and startup to the same config (they are identical on this platform)
+        if retrieve in ("running", "all"):
+            configs["running"] = config_output
+
+        if retrieve in ("startup", "all"):
+            configs["startup"] = config_output
+
+        return configs
     
     def _get_port_speed(self, speed):
         # Translate adva port speeds to standard port speeds
